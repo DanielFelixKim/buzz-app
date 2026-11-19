@@ -18,6 +18,7 @@
 //! cadence). Wry starts loading before Tauri's setup runs, but the macOS
 //! launch window stays hidden until the page shows it.
 
+use std::io::Write;
 use std::path::Path;
 
 use objc2::{msg_send, rc::Retained, runtime::AnyObject, sel, ClassType};
@@ -37,9 +38,15 @@ pub(crate) fn saved(config: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Replaces the saved choice only once the new one is fully written, so a
+/// failed save keeps the previous choice.
 fn save(config: &Path, enabled: bool) -> std::io::Result<()> {
     std::fs::create_dir_all(config)?;
-    std::fs::write(config.join(FILE), if enabled { "true" } else { "false" })
+    let mut staged = tempfile::NamedTempFile::new_in(config)?;
+    staged.write_all(if enabled { b"true" } else { b"false" })?;
+    staged.as_file().sync_all()?;
+    staged.persist(config.join(FILE))?;
+    Ok(())
 }
 
 /// WebKit's feature, when this WebKit can turn it off.
@@ -123,5 +130,19 @@ mod tests {
         assert!(saved(&config));
         save(&config, false).unwrap();
         assert!(!saved(&config));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_save_keeps_the_previous_choice() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        save(dir.path(), true).unwrap();
+        let permissions = |mode| std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(dir.path(), permissions(0o555)).unwrap();
+        let failed = save(dir.path(), false);
+        std::fs::set_permissions(dir.path(), permissions(0o755)).unwrap();
+        assert!(failed.is_err());
+        assert!(saved(dir.path()));
     }
 }

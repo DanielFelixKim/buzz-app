@@ -46,7 +46,7 @@ it("is off until the owner opts in, and keeps the choice for the next launch", a
   render(<RefreshRateSetting />, { wrapper: ToastProvider });
   expect(await screen.findByRole("switch")).not.toBeChecked();
   expect(toggle()).toHaveAccessibleDescription(
-    /Takes effect after restarting Buzz/,
+    /Takes effect after you quit and reopen Buzz/,
   );
   await user.click(toggle());
   expect(toggle()).toBeChecked();

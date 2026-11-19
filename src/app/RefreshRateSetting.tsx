@@ -36,14 +36,14 @@ export function RefreshRateSetting({ active = true }: { active?: boolean }) {
     <>
       <SwitchPreferenceRow
         label="Match display refresh rate"
-        description="Smoother animation on displays faster than 60 Hz. May use more power. Takes effect after restarting Buzz."
+        description="Smoother animation on displays faster than 60 Hz. May use more power. Takes effect after you quit and reopen Buzz."
         checked={enabled}
         onCheckedChange={save}
       />
       {active && unsaved && (
         <ToastNotice
           title="Refresh rate choice wasn’t saved"
-          description="Buzz will keep its previous refresh rate when it restarts. Try again."
+          description="Buzz will keep your previous choice when it reopens. Try again."
         >
           <Button type="button" size="sm" onClick={() => save(enabled)}>
             Retry saving refresh rate

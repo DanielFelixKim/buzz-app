@@ -969,9 +969,10 @@ and are asked to sign in again in Buzz.
   time beside each message everywhere or only in Solo chats; day dividers and
   screen-reader dates remain.
 - **Refresh rate**: in the Mac app, **Settings → Appearance → Match display
-  refresh rate** animates at the display's full rate, such as 120 Hz, instead
-  of about 60 fps. It is off by default, may use more power, and takes effect
-  after restarting Buzz. It is hidden where the system's WebKit cannot apply it.
+  refresh rate** animates the main window at the display's full rate, such as
+  120 Hz, instead of about 60 fps. A detached Huddle window stays near 60 fps.
+  It is off by default, may use more power, and takes effect after you quit
+  (⌘Q) and reopen Buzz. It is hidden where the system's WebKit cannot apply it.
 - **Back and Forward**: after following a channel or message link to another
   channel, Back and Forward restore the thread tab you last selected in the
   channel you left.
