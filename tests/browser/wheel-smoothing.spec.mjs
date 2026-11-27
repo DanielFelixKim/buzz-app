@@ -95,10 +95,12 @@ const dispatch = (target, ...deltas) =>
 /**
  * Dispatches one notch at `target` and runs only the glide's first frame. Later
  * frames wait for `window.__releaseFrames()`, so input lands mid-glide, still
- * within bottom follow's 80px, on every run. True when the notch was prevented.
+ * within bottom follow's 80px, on every run. It returns once that frame's
+ * scroll event has reached the scroller, as follow updates only on scroll.
+ * True when the notch was prevented.
  */
 const holdGlide = (target, deltaY) =>
-  target.evaluate((node, deltaY) => {
+  target.evaluate(async (node, deltaY) => {
     const held = [];
     const raf = window.requestAnimationFrame;
     window.__releaseFrames = () => {
@@ -114,9 +116,20 @@ const holdGlide = (target, deltaY) =>
     Object.defineProperty(event, "timeStamp", {
       value: window.__wheelGesture(),
     });
+    let scroller = node.parentElement;
+    while (
+      scroller &&
+      !/auto|scroll/.test(getComputedStyle(scroller).overflowY)
+    )
+      scroller = scroller.parentElement;
+    const top = scroller.scrollTop;
     node.dispatchEvent(event);
     const now = performance.now();
     for (const callback of held.splice(0)) callback(now + 16);
+    if (scroller.scrollTop !== top)
+      await new Promise((resolve) =>
+        scroller.addEventListener("scroll", resolve, { once: true }),
+      );
     return event.defaultPrevented;
   }, deltaY);
 /** The viewport Y of message `id`'s paragraph within `scroller`. */
