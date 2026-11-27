@@ -216,7 +216,7 @@ test.describe("thread panel", () => {
   });
   // A thread with unread replies opens at the first one; these start at the end.
   test.beforeEach(async ({ page, app }) => {
-    await open(page, app);
+    await open(page, app, { cold: true });
     await markAllRead(page);
   });
 
