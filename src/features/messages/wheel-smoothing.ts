@@ -129,9 +129,7 @@ function retarget(glide: Glide, to: number) {
   // The curve's starting slope is y1 / x1 times the segment's average speed.
   // With y1 at most 1 it never passes `to`, so a fast glide gaining a small
   // notch starts a little slower instead of overshooting and coming back.
-  const ratio = distance
-    ? Math.min(20, Math.max(0, (speed * duration) / distance))
-    : 0;
+  const ratio = distance ? (speed * duration) / distance : 0;
   glide.ease = ease(Math.max(EASE_Y1, Math.min(1, ratio * EASE_X1)));
   glide.from = from;
   glide.to = to;
@@ -177,6 +175,22 @@ export function smoothWheel(scroller: HTMLElement, intent: () => number) {
     gesture.last = event.timeStamp;
     return gesture.mouse;
   };
+  /** The scroller's own corrections since the glide last wrote: Virtua's and
+   * scroll-correction.ts in the timeline, reading corrections in a thread. */
+  const drift = (current: Glide) => {
+    const moved = scroller.scrollTop - current.written;
+    return Math.abs(moved) >= 1 ? moved : 0;
+  };
+  /** Carries those corrections instead of undoing them, so the glide's frames
+   * and any notch before the next frame work in the scroller's coordinates. */
+  const carry = (current: Glide) => {
+    const moved = drift(current);
+    if (!moved) return;
+    current.position += moved;
+    current.from += moved;
+    current.to += moved;
+    current.written = scroller.scrollTop;
+  };
   const step = (now: number) => {
     const current = glide;
     if (!current) return;
@@ -190,14 +204,7 @@ export function smoothWheel(scroller: HTMLElement, intent: () => number) {
       glide = undefined;
       return;
     }
-    // Carry the scroller's own corrections (Virtua's and scroll-correction.ts
-    // in the timeline, reading corrections in a thread) instead of undoing them.
-    const drift = scroller.scrollTop - current.written;
-    if (Math.abs(drift) >= 1) {
-      current.position += drift;
-      current.from += drift;
-      current.to += drift;
-    }
+    carry(current);
     current.start ??= now - FRAME_MS;
     current.last = now;
     const progress = (now - current.start) / current.duration;
@@ -245,6 +252,7 @@ export function smoothWheel(scroller: HTMLElement, intent: () => number) {
         superseded(glide))
     )
       stop();
+    if (glide) carry(glide);
     // The notch lands within the scroll range, easing into an edge.
     const to = Math.max(0, Math.min(max, (glide?.to ?? top) + delta));
     if (glide) retarget(glide, to);
@@ -282,10 +290,11 @@ export function smoothWheel(scroller: HTMLElement, intent: () => number) {
       return;
     take(event);
   };
-  // Not once newer intent (Jump to latest, a send) has ended the glide.
+  // Not once newer intent (Jump to latest, a send) has ended the glide. A
+  // correction since the last frame moves the rest with it.
   const target = () =>
     glide && (glide.intent === undefined || glide.intent === intent())
-      ? glide.to
+      ? glide.to + drift(glide)
       : undefined;
   targets.set(scroller, target);
   scroller.addEventListener("wheel", wheel, { passive: false });

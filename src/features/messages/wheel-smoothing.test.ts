@@ -184,8 +184,12 @@ describe("one device per gesture", () => {
   it("leaves a trackpad gesture native even if a delta comes through fractional", () => {
     const { timeline, text } = fakeTimeline();
     install(timeline);
-    for (const deltaY of [...TRACKPAD, 2.5, 3])
+    // Each event comes within the gap of the last, though the fractional one
+    // comes a gap after the first.
+    for (const deltaY of [1, 2, 2.5, 3]) {
       expect(wheel(text, { deltaY })).toBe(false);
+      eventTime += GESTURE_GAP_MS - 50;
+    }
     expect(frames.pending()).toBe(0);
   });
 
@@ -224,9 +228,10 @@ describe("gliding", () => {
     // 12 frames of 16ms in all.
     expect(frames.settle()).toBe(10);
     pause();
-    wheel(text, { deltaY: 480.5 });
+    // Past 840px the duration formula would go negative without its floor.
+    wheel(text, { deltaY: 1000.5 });
     expect(frames.settle()).toBe(6);
-    expect(timeline.scrollTop).toBeCloseTo(1000 + 10 * NOTCH + 480.5);
+    expect(timeline.scrollTop).toBeCloseTo(1000 + 10 * NOTCH + 1000.5);
   });
 
   it("keeps its speed through a notch that arrives mid-glide", () => {
@@ -294,6 +299,9 @@ describe("gliding", () => {
     wheel(text, { deltaY: 200.5 });
     frames.tick();
     expect(glideTarget(timeline)).toBeCloseTo(1200.5);
+    // A reply landed below and the panel pinned itself, before the next frame.
+    timeline.scrollTop += 300;
+    expect(glideTarget(timeline)).toBeCloseTo(1500.5);
     // Jump to latest, say, before the glide's next frame retires it.
     intent++;
     expect(glideTarget(timeline)).toBeUndefined();
@@ -312,6 +320,18 @@ describe("gliding", () => {
     expect(timeline.scrollTop).toBeGreaterThan(at + 100);
     frames.settle();
     expect(timeline.scrollTop).toBeCloseTo(1300.5);
+  });
+
+  it("keeps a correction that lands between a frame and the next notch", () => {
+    const { timeline, text } = fakeTimeline({ scrollTop: 120 });
+    install(timeline);
+    wheel(text, { deltaY: -100.5 });
+    frames.tick();
+    // Older history loaded above while reading upward near the top.
+    timeline.scrollTop += 200;
+    wheel(text, { deltaY: -100.5 });
+    frames.settle();
+    expect(timeline.scrollTop).toBeCloseTo(119);
   });
 
   it("stops at the bottom edge", () => {
@@ -468,8 +488,10 @@ describe("leaving input alone", () => {
     for (const key of ["ctrlKey", "metaKey", "shiftKey", "altKey"] as const)
       expect(wheel(text, { deltaY: NOTCH, [key]: true })).toBe(false);
     expect(wheel(text, { deltaX: 20.5, deltaY: NOTCH })).toBe(false);
-    expect(wheel(text, { deltaX: 4.5, deltaY: 0 })).toBe(false);
     expect(frames.pending()).toBe(0);
+    // In a wheel gesture, so only the zero delta itself sends it through.
+    expect(wheel(text, { deltaY: NOTCH })).toBe(true);
+    expect(wheel(text, { deltaY: 0 })).toBe(false);
   });
 
   it("skips wheels it cannot prevent or that an inner handler already took", () => {
