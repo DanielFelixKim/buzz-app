@@ -45,9 +45,11 @@ const NOTCH_DOWN = 6554 * 31 * (40 / 65536); // about 124px
 
 /**
  * Dispatches wheels at `target`. Reports whether they were prevented, and a
- * message in view: its paragraph's viewport Y before, at once and two frames
- * on. The timeline corrects scrollTop as rows above it measure, so movement is
- * read against content, as timeline.mjs anchors are, not scrollTop.
+ * message in view: its paragraph's viewport Y before, at once and after the
+ * glide's first frame. That frame runs 16ms on, however slow the runner's real
+ * frames are, so it is always partway. Later frames run normally. The timeline
+ * corrects scrollTop as rows above it measure, so movement is read against
+ * content, as timeline.mjs anchors are, not scrollTop.
  */
 const dispatch = (target, ...deltas) =>
   target.evaluate((node, deltas) => {
@@ -67,6 +69,9 @@ const dispatch = (target, ...deltas) =>
         .getBoundingClientRect().top - bounds.top;
     const start = top();
     const timeStamp = window.__wheelGesture();
+    const held = [];
+    const raf = window.requestAnimationFrame;
+    window.requestAnimationFrame = (callback) => held.push(callback);
     const events = deltas.map((deltaY) => {
       const event = new WheelEvent("wheel", {
         bubbles: true,
@@ -77,20 +82,17 @@ const dispatch = (target, ...deltas) =>
       node.dispatchEvent(event);
       return event;
     });
+    window.requestAnimationFrame = raf;
     const immediate = top();
-    return new Promise((resolve) =>
-      requestAnimationFrame(() =>
-        requestAnimationFrame(() =>
-          resolve({
-            prevented: events.every((event) => event.defaultPrevented),
-            id,
-            start,
-            immediate,
-            frame: top(),
-          }),
-        ),
-      ),
-    );
+    const now = performance.now();
+    for (const callback of held.splice(0)) callback(now + 16);
+    return {
+      prevented: events.every((event) => event.defaultPrevented),
+      id,
+      start,
+      immediate,
+      frame: top(),
+    };
   }, deltas);
 /**
  * Dispatches one notch at `target` and runs only the glide's first frame. Later
@@ -163,7 +165,7 @@ test("glides a mouse notch, releases bottom follow, and leaves trackpad deltas a
   expect(notch.prevented).toBe(true);
   expect(notch.immediate, "no jump before the first frame").toBe(notch.start);
   expect(notch.frame).toBeGreaterThan(notch.start);
-  expect(notch.frame, "partway after two frames").toBeLessThan(
+  expect(notch.frame, "partway after the first frame").toBeLessThan(
     notch.start - NOTCH_UP - 1,
   );
   await arrives(page, notch, NOTCH_UP);
@@ -263,7 +265,7 @@ test.describe("thread panel", () => {
     expect(notch.prevented).toBe(true);
     expect(notch.immediate, "no jump before the first frame").toBe(notch.start);
     expect(notch.frame).toBeGreaterThan(notch.start);
-    expect(notch.frame, "partway after two frames").toBeLessThan(
+    expect(notch.frame, "partway after the first frame").toBeLessThan(
       notch.start - NOTCH_UP - 1,
     );
     // The reply moves opposite the wheel, by the whole notch.
