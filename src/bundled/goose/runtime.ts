@@ -1,3 +1,5 @@
+import { GooseVoiceSettings } from "./voice-settings";
+import { openVoice, seatBound, VOICE_STOP_TIMEOUT_MS } from "./voice";
 import { ownerInstructions } from "../../features/agent-harness/plugin-instructions";
 import {
   ProjectSource,
@@ -24,6 +26,7 @@ import {
 // fails.
 import type { Context } from "../../buzz-mcp/client";
 import {
+  coreMemorySection,
   MemoryReads,
   READ_TIMEOUT_MS,
 } from "../../features/agent-harness/core-memory";
@@ -39,6 +42,7 @@ import {
   mentionAuthority,
   type Agent,
   type AgentHandle,
+  type AgentVoiceSeat,
   type Agents,
   type Delivery,
   type StandaloneTurn,
@@ -81,7 +85,10 @@ import type {
 } from "../../features/agents/service";
 import { type AgentKey, pubkeyOf } from "../../features/agents/membership";
 import { sessionPrompts } from "../../features/agents/session-prompts";
-import { withWakes } from "../../features/agents/session-usage";
+import {
+  withLauncherSessionIds,
+  withWakes,
+} from "../../features/agents/session-usage";
 import { standaloneSessions } from "../../features/agents/standalone-sessions";
 import { localStore, type AgentStore } from "../../features/agents/store";
 import type { Host } from "../../features/host/service";
@@ -102,7 +109,10 @@ import {
   worksElsewhere,
 } from "../../features/agent-harness/project";
 import { referencedSkills } from "../../features/agent-harness/referenced-folders";
-import type { Exclusive } from "../../features/agent-harness/acp/agent-sessions";
+import {
+  boundSession,
+  type Exclusive,
+} from "../../features/agent-harness/acp/agent-sessions";
 import {
   placeOf,
   sectionsOf,
@@ -110,6 +120,7 @@ import {
 import type { SectionChoices } from "../../features/agent-harness/sections/choices";
 import {
   bindSession,
+  parseBinding,
   type TurnContext,
 } from "../../features/agents/gateway/contract";
 import {
@@ -137,6 +148,7 @@ import { forwardedTurn, type GatewayProvider } from "./forwarded";
 import { marked, sessionTags, unforged } from "./transcript";
 import {
   absolute,
+  abortable,
   AgentProcess,
   AgentSessions,
   localSessions,
@@ -265,6 +277,23 @@ type Entry = {
 
 export class GooseRuntime {
   private readonly agents = new Map<string, Entry>();
+  readonly voiceSettings: GooseVoiceSettings;
+  private readonly voiceSeats = new Set<AbortController>();
+  /** Agents whose process still has the previous voice switch, each with
+   * what settles once it is retired. */
+  private readonly refreshVoice = new Map<
+    Entry,
+    { done: Promise<void>; resolve: () => void }
+  >();
+
+  private refreshVoiceProcess(entry: Entry) {
+    const pending = this.refreshVoice.get(entry);
+    if (!pending || !entry.sessions.quiescent) return;
+    this.refreshVoice.delete(entry);
+    entry.goose.refresh();
+    entry.sessions.reconfigure(true);
+    pending.resolve();
+  }
   private readonly memoryReads = new MemoryReads();
   private readonly listeners = new Set<() => void>();
   private readonly views = new Map<
@@ -304,8 +333,211 @@ export class GooseRuntime {
       key: AgentKey,
     ) => AgentReads | undefined,
   ) {
+    const desktop =
+      host.spawn && host.resolveDirectory
+        ? {
+            spawn: host.spawn.bind(host),
+            resolveDirectory: host.resolveDirectory.bind(host),
+          }
+        : undefined;
+    this.voiceSettings = new GooseVoiceSettings(desktop, storage, (enabled) => {
+      if (!enabled) for (const seat of this.voiceSeats) seat.abort();
+      for (const entry of this.agents.values()) {
+        if (!this.refreshVoice.has(entry)) {
+          let resolve!: () => void;
+          const done = new Promise<void>((settle) => (resolve = settle));
+          this.refreshVoice.set(entry, { done, resolve });
+        }
+        this.refreshVoiceProcess(entry);
+      }
+    });
     // Once found, agents on Recommended take it up.
     this.unfollow = recommended?.subscribe(() => this.sync(this.synced));
+  }
+
+  async voice(seat: AgentVoiceSeat, agent: AgentHandle) {
+    seat.signal.throwIfAborted();
+    if (!this.voiceSettings.enabled)
+      throw new Error("Turn on Goose voice in settings first.");
+    if (seat.agent.protection || agent.protection)
+      throw new Error("Voice is unavailable for protected agents");
+    const entry = this.entry(agent.key, config(seat.config));
+    entry.handle = agent;
+    entry.team = seat.team ?? "";
+    const { channelId } = seat.conversation;
+    const abort = new AbortController();
+    const signal = AbortSignal.any([
+      seat.signal,
+      entry.lifetime.signal,
+      abort.signal,
+    ]);
+    // Switching voice off cancels a seat that is still waiting, too.
+    this.voiceSeats.add(abort);
+    let held: Awaited<ReturnType<typeof entry.sessions.retain>>;
+    try {
+      // A process started before the switch changed cannot start voice, and
+      // holding its session would keep it from being replaced.
+      for (;;) {
+        const pending = this.refreshVoice.get(entry);
+        if (!pending) break;
+        await abortable(pending.done, signal);
+      }
+      // Opened untimed, so the seat bounds it: a late one fails only the seat.
+      const late = new AbortController();
+      const timer = setTimeout(
+        () => late.abort(new Error("Goose did not open its session in time")),
+        VOICE_STOP_TIMEOUT_MS,
+      );
+      held = await entry.sessions
+        .retain(
+          channelId,
+          AbortSignal.any([signal, late.signal]),
+          sessionTitle(entry.name, channelId),
+        )
+        .finally(() => clearTimeout(timer));
+    } catch (error) {
+      this.voiceSeats.delete(abort);
+      throw error;
+    }
+    let media: Awaited<ReturnType<typeof openVoice>> | undefined;
+    let preparing: Promise<void> | undefined;
+    let installing: Promise<unknown> | undefined;
+    let openingDone!: () => void;
+    const opened = new Promise<void>((resolve) => {
+      openingDone = resolve;
+    });
+    let closing: Promise<void> | undefined;
+    const close = () => {
+      if (closing) return closing;
+      signal.removeEventListener("abort", onAbort);
+      abort.abort();
+      closing = (async () => {
+        await opened;
+        // A session still on voice's instructions never runs typed work: a
+        // clear that did not finish is owed, and its next turn runs it first.
+        // goose may apply writes out of order, so what is owed waits for each
+        // this seat sent: a late refresh before the next one, an install
+        // before its clear. One that is late is waited for again, never sent
+        // beside a later write.
+        let clearing: Promise<unknown> | undefined;
+        const refresh = preparing;
+        const install = installing;
+        let owed = refresh
+          ? async () => {
+              clearing ??= Promise.allSettled([refresh, install])
+                .then(
+                  () =>
+                    install &&
+                    held.process.request(
+                      "_goose/unstable/session/system-prompt/set",
+                      {
+                        sessionId: held.sessionId,
+                        mode: "append",
+                        key: "buzz-voice",
+                        text: "",
+                      },
+                    ),
+                )
+                .catch((error: unknown) => {
+                  clearing = undefined;
+                  throw error;
+                });
+              // Untimed, as a timed request that ran late would stop the process.
+              await seatBound(
+                clearing,
+                install
+                  ? "Goose did not clear its voice instructions in time"
+                  : "Goose did not update its instructions in time",
+              );
+            }
+          : undefined;
+        try {
+          await media?.close();
+          // Before admission, the busy task belongs to typed work. Canceling
+          // this opening must release its lease without waiting for that task.
+          if (!owed) return;
+          held.interrupt();
+          await held.externalIdle();
+          await owed().then(
+            () => (owed = undefined),
+            () => undefined,
+          );
+        } finally {
+          held.release(owed);
+          this.voiceSeats.delete(abort);
+          for (const pending of this.refreshVoice.keys())
+            this.refreshVoiceProcess(pending);
+        }
+      })();
+      return closing;
+    };
+    const onAbort = () => {
+      void close();
+      if (!seat.signal.aborted) seat.ended(new Error("Goose voice stopped"));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    try {
+      // Who the agent is reaches the voice model too, not just delegated work.
+      const memory = await this.core(agent.key, signal);
+      const instructions = [
+        `You are ${agent.name}.`,
+        entry.config.instructions.trim()
+          ? `<agent-instructions>\n${entry.config.instructions.trim()}\n</agent-instructions>`
+          : "",
+        entry.team.trim(),
+        memory ? coreMemorySection(memory) : "",
+      ]
+        .filter(Boolean)
+        .join("\n\n");
+      await abortable(held.idle(), signal);
+      signal.throwIfAborted();
+      held.reserve();
+      await held.select();
+      // Delegated work runs on this session's prompt, which only a typed
+      // turn would otherwise bring up to date.
+      preparing = held.prepare();
+      await seatBound(
+        preparing,
+        "Goose did not update its instructions in time",
+      );
+      signal.throwIfAborted();
+      entry.contexts.set(channelId, { channel: channelId, topLevel: true });
+      installing = held.process.request(
+        "_goose/unstable/session/system-prompt/set",
+        {
+          sessionId: held.sessionId,
+          mode: "append",
+          key: "buzz-voice",
+          text: `Voice work acts for owner ${agent.owner}. Buzz tools default to room ${channelId} at top level. Answer delegated spoken requests in a few plain spoken sentences as your final answer; the voice model speaks it. Do not use send merely to repeat that spoken answer.`,
+        },
+      );
+      await seatBound(
+        installing,
+        "Goose did not install its voice instructions in time",
+      );
+      signal.throwIfAborted();
+      media = await openVoice(
+        held.process,
+        held.sessionId,
+        {
+          ...seat,
+          signal,
+          ended: (error) => {
+            void close();
+            seat.ended(error);
+          },
+        },
+        instructions,
+        (run) => this.voiceSettings.start(signal, run),
+      );
+      signal.throwIfAborted();
+      openingDone();
+      return { input: media.input, close };
+    } catch (error) {
+      openingDone();
+      await close();
+      throw error;
+    }
   }
   private reads(key: AgentKey) {
     return (
@@ -334,6 +566,19 @@ export class GooseRuntime {
       sessions,
       standaloneSessions(this.agentStore, "goose", agent).list(),
     );
+  }
+  /** `sessions` with each one's saved gateway launcher session id, when
+   * present. */
+  withLauncherSessionIds(agent: AgentKey, sessions: readonly SessionUsage[]) {
+    const ids = new Map<string, string>();
+    for (const [, saved] of localSessions(this.storage, agent).list()) {
+      const bound = boundSession(saved);
+      if (!bound || bound === "malformed") continue;
+      const binding = parseBinding(bound.value);
+      if (binding && !ids.has(bound.session))
+        ids.set(bound.session, binding.client_session_id);
+    }
+    return withLauncherSessionIds(sessions, ids);
   }
 
   /** What each of the agent's sessions started with. */
@@ -1729,6 +1974,7 @@ export class GooseRuntime {
         undefined,
         () => entry.handle,
         () => compactAt(entry.config.compactAt),
+        () => this.voiceSettings.enabled,
       ),
       tools: undefined as unknown as ToolServer,
       retiring: new Set(),
@@ -1754,6 +2000,11 @@ export class GooseRuntime {
         conversation &&
         !entry.forwarding.has(conversation) &&
         entry.sessions.current(conversation);
+      const turn =
+        current &&
+        (() => {
+          if (!current()) throw new Error("The Goose turn has ended");
+        });
       const signal = AbortSignal.any([
         entry.lifetime.signal,
         workSignal ?? AbortSignal.abort(new Error("The turn has ended")),
@@ -1763,11 +2014,9 @@ export class GooseRuntime {
         appClient(handle, {
           signal,
           callSignal: signal,
-          ...(current && {
-            check: () => {
-              if (!current()) throw new Error("The Goose turn has ended");
-            },
-          }),
+          // Operation-backed tools need a native call. A forwarded turn's
+          // session runs outside `sessions`, so it gets neither.
+          ...(turn && { check: turn, nativeCall: turn }),
           // Each message it posts carries its session's context size.
           contextTokens: () => contextTokens,
           // Its pre-tool check reviews every call, Buzz's extension included.
@@ -1789,6 +2038,7 @@ export class GooseRuntime {
           signingAuthority: relayKeyOf(
             ownerReads(this.relay(agent), pubkeyOf(agent)),
           ),
+          searchFrom: this.relay(agent)?.snapshot().session.searchFrom,
           read: (path) => {
             // Relative to where the conversation's session runs. While Buzz
             // reconnects, that is the folder its session started in.
@@ -1807,7 +2057,7 @@ export class GooseRuntime {
                 )
               : this.desktop.readFile(path, { cwd });
           },
-          memories: (slug) => this.memories(agent, slug),
+          memories: (slug, strong) => this.memories(agent, slug, strong),
           remembered: () => this.forget(agent),
         });
       const context = (conversation && entry.contexts.get(conversation)) || {};
@@ -1840,6 +2090,7 @@ export class GooseRuntime {
         protection,
         () => entry.handle,
         () => compactAt(entry.config.compactAt),
+        () => this.voiceSettings.enabled,
       );
       const worker = entry.worker;
       const { stopping } = entry;
@@ -1870,7 +2121,10 @@ export class GooseRuntime {
           );
       },
       tags: (conversation) => sessionTags(agent, conversation),
-      onChange: () => this.notify(),
+      onChange: () => {
+        this.notify();
+        this.refreshVoiceProcess(entry);
+      },
       // Read as each turn starts, so a change needs no restart.
       choice: () => this.choice(entry),
       // The prompt's other parts, its instructions, team, name, core memory
@@ -1937,7 +2191,7 @@ export class GooseRuntime {
   /** The agent's memory, or only entry `slug`, as the owner's reads of its
    * community give it: it is encrypted to the owner, so no agent key is
    * needed. */
-  private memories(agent: AgentKey, slug?: string) {
+  private memories(agent: AgentKey, slug?: string, strong?: boolean) {
     const pubkey = pubkeyOf(agent);
     const reads = this.reads(agent);
     if (!reads) return Promise.reject(new Error("Buzz is not connected"));
@@ -1946,6 +2200,7 @@ export class GooseRuntime {
       pubkey,
       AbortSignal.timeout(READ_TIMEOUT_MS),
       slug,
+      strong,
     );
   }
   private forget(agent: AgentKey) {
