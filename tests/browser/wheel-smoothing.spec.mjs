@@ -233,17 +233,24 @@ test.describe("thread panel", () => {
   test.beforeEach(async ({ page, app }) => {
     await open(page, app, { cold: true });
     await markAllRead(page);
+    // Marking read moves the timeline; let its corrections land first.
+    await settle(page);
   });
+  /** Opens `root`'s thread. A DOM click, not native pointer input: Linux
+   * WebKit posing as Mac WebKit (as this spec makes it) has stalled on a
+   * native click here, and this spec tests the wheel, not the click. */
+  const openThread = (page, root) =>
+    page
+      .locator(`[data-channel-timeline] [data-message-id="${root.id}"]`)
+      .getByRole("button", { name: /^View thread:/ })
+      .dispatchEvent("click");
 
   test("glides a mouse notch through thread replies and releases bottom follow", async ({
     page,
     app,
   }) => {
     const { root, replies } = app.presenceThread;
-    await page
-      .locator(`[data-channel-timeline] [data-message-id="${root.id}"]`)
-      .getByRole("button", { name: /^View thread:/ })
-      .click();
+    await openThread(page, root);
     const thread = page.getByRole("region", {
       name: "Thread messages",
       exact: true,
@@ -328,10 +335,7 @@ test.describe("thread panel", () => {
     app,
   }) => {
     const { root, replies } = app.presenceThread;
-    await page
-      .locator(`[data-channel-timeline] [data-message-id="${root.id}"]`)
-      .getByRole("button", { name: /^View thread:/ })
-      .click();
+    await openThread(page, root);
     const thread = page.getByRole("region", {
       name: "Thread messages",
       exact: true,
