@@ -2,7 +2,6 @@ import { finalizeEvent, generateSecretKey } from "nostr-tools";
 import { test, expect } from "./fixture.mjs";
 import { expectAnchor, open, settle, wheel } from "./timeline.mjs";
 import { settlePanelMotion } from "./navigation.mjs";
-import { markAllRead } from "./reading.mjs";
 
 // Browser-only: real animation frames, each engine's scrollTop clamping and
 // rounding, Virtua's scroll handling, and the panels' own bottom follow. The
@@ -229,21 +228,28 @@ test.describe("thread panel", () => {
     threadUnread: true,
     presenceThreadAuthors: 60,
   });
-  // A thread with unread replies opens at the first one; these start at the end.
   test.beforeEach(async ({ page, app }) => {
     await open(page, app, { cold: true });
-    await markAllRead(page);
-    // Marking read moves the timeline; let its corrections land first.
-    await settle(page);
   });
-  /** Opens `root`'s thread. A DOM click, not native pointer input: Linux
-   * WebKit posing as Mac WebKit (as this spec makes it) has stalled on a
-   * native click here, and this spec tests the wheel, not the click. */
-  const openThread = (page, root) =>
-    page
+  /** Opens `root`'s thread at its latest reply, following the bottom. Its
+   * unread replies open it at the first one; Jump to latest takes it to the
+   * end. Not by marking all read: under the Mac WebKit this spec poses as,
+   * Linux WebKit has stalled just after that dialog returned focus to the
+   * composer. DOM clicks, as this spec tests the wheel, not the clicks. */
+  const openThread = async (page, root) => {
+    await page
       .locator(`[data-channel-timeline] [data-message-id="${root.id}"]`)
       .getByRole("button", { name: /^View thread:/ })
       .dispatchEvent("click");
+    const thread = page.getByRole("region", {
+      name: "Thread messages",
+      exact: true,
+    });
+    const jump = thread.getByRole("button", { name: /^Jump to latest/ });
+    await expect(jump).toBeVisible();
+    await jump.dispatchEvent("click");
+    await expect(jump).toBeHidden();
+  };
 
   test("glides a mouse notch through thread replies and releases bottom follow", async ({
     page,
