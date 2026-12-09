@@ -2744,6 +2744,107 @@ it("retains the native caret after replacing text with an unchanged suffix", asy
   expect(h.input.selectionEnd).toBe(10);
 });
 
+/** macOS's delayed smart-quote swap as WebKit runs it behind the caret:
+ * beforeinput while the caret is still after the word, the swap, input with
+ * the caret just past the new quote, then WebKit's own restore. Beside an
+ * uneditable chip that restore falls back to one character past the quote;
+ * `restored` replays a restore that found the saved caret instead. */
+function swapQuoteBehindCaret(
+  input: ComposerInputElement,
+  restored: "fallback" | "saved",
+) {
+  const selection = document.getSelection();
+  const node = selection?.focusNode;
+  const caret = selection?.focusOffset ?? 0;
+  if (!selection || !(node instanceof Text)) throw new Error("No text caret");
+  const at = node.data.lastIndexOf("'");
+  if (at < 0 || at >= caret) throw new Error("No quote behind the caret");
+  const init = { bubbles: true, inputType: "insertReplacementText" };
+  const before = new InputEvent("beforeinput", { ...init, cancelable: true });
+  Object.defineProperty(before, "getTargetRanges", {
+    value: () => [
+      new StaticRange({
+        startContainer: node,
+        startOffset: at,
+        endContainer: node,
+        endOffset: at + 1,
+      }),
+    ],
+  });
+  fireEvent(input, before);
+  node.replaceData(at, 1, "’");
+  selection.collapse(node, at + 1);
+  fireEvent(input, new InputEvent("input", init));
+  selection.collapse(node, restored === "fallback" ? at + 2 : caret);
+  document.dispatchEvent(new Event("selectionchange"));
+}
+const chipThenQuote = "https://github.com/block/buzz/pull/117 I'll ";
+const nextTask = () => act(() => new Promise((resolve) => setTimeout(resolve)));
+
+it("puts the caret back after a smart-quote swap that WebKit restores one past the quote", async () => {
+  const h = mount(chipThenQuote, { links: true });
+  expect(h.input.querySelectorAll("[data-link]")).toHaveLength(1);
+  await act(async () => swapQuoteBehindCaret(h.input, "fallback"));
+  await nextTask();
+  expect(h.input).toHaveValue("https://github.com/block/buzz/pull/117 I’ll ");
+  expect(h.input.selectionStart).toBe(chipThenQuote.length);
+  await h.user.keyboard("take");
+  expect(h.input).toHaveValue(
+    "https://github.com/block/buzz/pull/117 I’ll take",
+  );
+});
+it("puts the caret back for a key typed before the swap's task ends", async () => {
+  const h = mount(chipThenQuote, { links: true });
+  await act(async () => {
+    swapQuoteBehindCaret(h.input, "fallback");
+    fireEvent.keyDown(h.input, { key: "t" });
+  });
+  expect(h.input.selectionStart).toBe(chipThenQuote.length);
+});
+it("puts the caret back for Shift+Enter typed before the swap's task ends", async () => {
+  const h = mount(chipThenQuote, { links: true });
+  await act(async () => {
+    swapQuoteBehindCaret(h.input, "fallback");
+    fireEvent.keyDown(h.input, { key: "Enter", shiftKey: true });
+  });
+  expect(h.input.value.startsWith(chipThenQuote.replace("'", "’"))).toBe(true);
+});
+it("keeps a caret an arrow key moves before a smart-quote swap's task ends", async () => {
+  const h = mount(chipThenQuote, { links: true });
+  await act(async () => {
+    swapQuoteBehindCaret(h.input, "fallback");
+    fireEvent.keyDown(h.input, { key: "ArrowLeft" });
+  });
+  await nextTask();
+  expect(h.input.selectionStart).not.toBe(chipThenQuote.length);
+});
+it("leaves a caret WebKit restored itself after a smart-quote swap", async () => {
+  const h = mount("I'll ");
+  await act(async () => swapQuoteBehindCaret(h.input, "saved"));
+  await nextTask();
+  expect(h.input).toHaveValue("I’ll ");
+  expect(h.input.selectionStart).toBe(5);
+});
+it("keeps a caret a caller sets before a smart-quote swap's task ends", async () => {
+  const h = mount(chipThenQuote, { links: true });
+  await act(async () => {
+    swapQuoteBehindCaret(h.input, "fallback");
+    h.input.setSelectionRange(0, 0);
+  });
+  await nextTask();
+  expect(h.input.selectionStart).toBe(0);
+});
+it("keeps a caret the person moves before a smart-quote swap's task ends", async () => {
+  const h = mount(chipThenQuote, { links: true });
+  await act(async () => {
+    swapQuoteBehindCaret(h.input, "fallback");
+    fireEvent.mouseDown(h.input);
+    h.input.setSelectionRange(0, 0);
+  });
+  await nextTask();
+  expect(h.input.selectionStart).toBe(0);
+});
+
 /** A character the host's native text-input path can commit as typed text for
  * a caret or function key. The desktop build committed U+001D on a Right
  * Arrow press: a key's raw keyboard-layout translation is a C0 control (the
@@ -5393,5 +5494,136 @@ describe("quoting timeline content", () => {
     });
     expect(onPasteTooLong).toHaveBeenCalledOnce();
     expect(h.markdown()).toBe("keep");
+  });
+});
+
+describe("pasting while this device opts out of conversion", () => {
+  const micAnchor = `<a href="${profileTarget(mic)}">@Mic Fixture</a>`;
+  beforeEach(() => act(() => setMarkdownAsTypedPreference(true)));
+  afterEach(() => {
+    act(() => setMarkdownAsTypedPreference(false));
+    localStorage.removeItem("buzz-message-markdown-as-typed.v1");
+  });
+
+  it("pastes this app's formatted copies as their Markdown source", async () => {
+    act(() => setMarkdownAsTypedPreference(false));
+    const h = mount();
+    await h.user.keyboard("**bold** and `code`{Enter}- one{Enter}two");
+    expect(h.input.querySelector("strong, code, ul")).not.toBeNull();
+    act(() => h.input.setSelectionRange(0, h.input.value.length));
+    const copied = clipboard(h.input, "copy");
+    act(() => setMarkdownAsTypedPreference(true));
+    const target = mount();
+    paste(target.input, copied.text ?? "", copied.html);
+    expect(target.input.querySelector("strong, code, ul, li")).toBeNull();
+    expect(target.markdown()).toBe(h.markdown());
+    act(() => target.input.reset(mentionDraft("")));
+    paste(
+      target.input,
+      "Ship it",
+      timelineHtml("<strong>Ship</strong> <em>it</em>"),
+    );
+    expect(target.input.querySelector("strong, em")).toBeNull();
+    expect(target.markdown()).toBe("**Ship** _it_");
+    act(() => setMarkdownAsTypedPreference(false));
+    act(() => target.input.reset(mentionDraft("")));
+    paste(target.input, copied.text ?? "", copied.html);
+    expect(target.input.querySelector("strong")).toHaveTextContent("bold");
+  });
+
+  it("keeps copied mentions as recipients, multi-word names included", () => {
+    const accept = vi.fn((pubkey: string) => ({ pubkey, name: "Mic Fixture" }));
+    const h = mount("", { links: true, acceptRecipient: accept });
+    paste(
+      h.input,
+      "Ask @Mic Fixture about code",
+      timelineHtml(`Ask ${micAnchor} about <code>code</code>`),
+    );
+    expect(h.draft().recipients).toMatchObject([{ pubkey: mic }]);
+    expect(h.input.querySelector("code")).toBeNull();
+    // Composer to composer keeps the recipient through the composer's flavors.
+    act(() => h.input.setSelectionRange(0, h.input.value.length));
+    const copied = clipboard(h.input, "copy");
+    const target = mount("", { links: true, acceptRecipient: accept });
+    paste(target.input, copied.text ?? "", copied.html);
+    expect(target.draft().recipients).toMatchObject([{ pubkey: mic }]);
+    expect(target.markdown()).toBe(h.markdown());
+  });
+
+  it("keeps handles copied from code or a quote literal, even mid-line", () => {
+    const h = mount("Note: ", { onPastedMentions: vi.fn() });
+    act(() => h.input.setSelectionRange(6, 6));
+    paste(h.input, "@alice", timelineHtml("<code>@alice</code>"));
+    expect(h.draft().pending).toBeUndefined();
+    paste(
+      h.input,
+      "@alice",
+      '<div data-buzz-copy="timeline"><blockquote><p>@alice</p></blockquote></div>',
+    );
+    expect(h.markdown()).toBe("Note: `@alice`\n\n> @alice");
+    expect(h.draft().pending).toBeUndefined();
+    act(() => h.input.reset(mentionDraft("")));
+    paste(h.input, "hi @alice", timelineHtml("<strong>hi</strong> @alice"));
+    expect(h.draft().pending).toMatchObject([{ name: "alice" }]);
+  });
+
+  it.each([
+    ["a quote", "<blockquote><p>quoted</p></blockquote>", "blockquote"],
+    ["a list", "<ul><li><p>one</p></li></ul>", "list"],
+    ["a list from 2", '<ol start="2"><li><p>two</p></li></ol>', "list"],
+  ])("keeps text around %s pasted mid-line out of it", (_case, inner, type) => {
+    const h = mount("left right");
+    act(() => h.input.setSelectionRange(4, 5));
+    paste(h.input, "x", `<div data-buzz-copy="timeline">${inner}</div>`);
+    expect(
+      fromMarkdown(h.markdown()).children.map((node) => node.type),
+    ).toEqual(["paragraph", type, "paragraph"]);
+  });
+
+  it.each([
+    [
+      "the marker as text",
+      '<pre><code>const marker = "data-buzz-copy"; // @alice</code></pre>',
+      'const marker = "data-buzz-copy"; // @alice',
+    ],
+    [
+      "the marker in a comment",
+      "<!-- data-buzz-copy --><blockquote>@alice</blockquote>",
+      "@alice",
+    ],
+    [
+      "a single-quoted marker",
+      "<div data-buzz-copy='timeline'><code>@alice</code></div>",
+      "@alice",
+    ],
+    [
+      "a composer marker",
+      '<div data-buzz-copy="composer"><code>@alice</code></div>',
+      "@alice",
+    ],
+  ])("keeps a protected handle literal behind %s", (_case, html, text) => {
+    const h = mount("", { onPastedMentions: vi.fn() });
+    paste(h.input, text, html);
+    expect(h.draft().pending).toBeUndefined();
+  });
+
+  it("keeps an external link beside marker text", () => {
+    const h = mount();
+    paste(
+      h.input,
+      "See data-buzz-copy in docs",
+      '<p>See data-buzz-copy in <a href="https://example.com/docs">docs</a></p>',
+    );
+    expect(h.markdown()).toBe(
+      "See data-buzz-copy in [docs](https://example.com/docs)",
+    );
+  });
+
+  it("pastes a URL over a selection as text instead of linking it", () => {
+    const h = mount("read this");
+    act(() => h.input.setSelectionRange(5, 9));
+    paste(h.input, "https://example.com/spec");
+    expect(h.input.querySelector("a")).toBeNull();
+    expect(h.markdown()).toBe("read https://example.com/spec ");
   });
 });
