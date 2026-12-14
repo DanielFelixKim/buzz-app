@@ -35,18 +35,18 @@ export function toPixels(event: WheelInput, element: Element) {
   return event.deltaY;
 }
 
-/** A dialog or open popover rendered within message DOM (an expanded
- * equation, a hover card) is outside the scroller's native scroll chain. */
-function insideOverlay(target: Element) {
-  if (target.closest('dialog, [role="dialog"], [aria-modal="true"]'))
-    return true;
-  for (
-    let node = target.closest("[popover]");
-    node;
-    node = node.parentElement?.closest("[popover]") ?? null
-  )
-    if (node.matches(":popover-open")) return true;
-  return false;
+/** Whether `path` (a wheel's composed path up to, not including, the scroller)
+ * passes through a dialog or open popover rendered within the scroller's DOM
+ * (an expanded equation, a hover card): it's outside the scroller's native
+ * scroll chain. A dialog around the scroller itself, such as the sheet an
+ * inline thread opens in, doesn't count. */
+function throughOverlay(path: readonly EventTarget[]) {
+  return path.some(
+    (node) =>
+      node instanceof Element &&
+      (node.matches('dialog, [role="dialog"], [aria-modal="true"]') ||
+        (node.hasAttribute("popover") && node.matches(":popover-open"))),
+  );
 }
 
 /** How long a glide of `distance` pixels takes: Chromium's wheel durations. */
@@ -314,17 +314,13 @@ function glider(
 export function smoothWheel(scroller: HTMLElement, intent: () => number) {
   const own = glider(scroller, intent);
   const wheel = (event: WheelEvent) => {
-    if (
-      event.defaultPrevented ||
-      !(event.target instanceof Element) ||
-      insideOverlay(event.target)
-    )
-      return;
+    if (event.defaultPrevented || !(event.target instanceof Element)) return;
     // A scroller within it with room this way scrolls itself, as one that
     // stops the chain keeps the wheel. At its end, the notch is this one's.
     const path = event.composedPath();
     const within = path.slice(0, Math.max(0, path.indexOf(scroller)));
-    if (chain(within, event.deltaY) !== undefined) return;
+    if (throughOverlay(within) || chain(within, event.deltaY) !== undefined)
+      return;
     own.take(event);
   };
   // After the app root's handlers, a notch has raised all its own intent.

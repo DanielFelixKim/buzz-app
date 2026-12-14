@@ -559,6 +559,11 @@ describe("leaving input alone", () => {
     expect(wheel(button, { deltaY: NOTCH })).toBe(false);
     expect(wheel(overlay, { deltaY: -NOTCH })).toBe(false);
     expect(frames.pending()).toBe(0);
+    // One around the scroller, such as an inline thread's sheet, still glides.
+    const sheet = create();
+    timeline.before(sheet);
+    sheet.append(timeline);
+    expect(wheel(row, { deltaY: NOTCH })).toBe(true);
   });
 
   it("leaves other open popovers in a message, such as a hover card, alone", () => {
